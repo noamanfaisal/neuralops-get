@@ -238,6 +238,10 @@ services:
     image: ${NEURALOPS_IMAGE:-noamanfaisal/neuralops:latest}
     profiles: ["production"]
     container_name: neuralops-centrifugo
+    # The four insecure flags are ignored: the image entrypoint drops them and
+    # Centrifugo requires nucleus's tokens (MISSING §18a). They stay one release
+    # so an older image brought back with `neuralops update <version>` keeps
+    # realtime, then they go.
     command: ["centrifugo", "nexus-transport", "--admin.enabled", "--admin.insecure", "--client.insecure", "--http_api.insecure"]
     restart: unless-stopped
     env_file:
@@ -510,6 +514,10 @@ services:
     image: neuralops:dev-local   # built once by nucleus-dev above
     profiles: ["dev"]
     container_name: neuralops-centrifugo-dev
+    # The four insecure flags are ignored: the image entrypoint drops them and
+    # Centrifugo requires nucleus's tokens (MISSING §18a). They stay one release
+    # so an older image brought back with `neuralops update <version>` keeps
+    # realtime, then they go.
     command: ["centrifugo", "nexus-transport", "--admin.enabled", "--admin.insecure", "--client.insecure", "--http_api.insecure"]
     env_file:
       - ./neuralops/secrets.env
