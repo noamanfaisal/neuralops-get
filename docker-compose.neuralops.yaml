@@ -50,13 +50,22 @@
 # --env-file neuralops/secrets.env flag can no longer silently leave them
 # blank (Compose would otherwise just warn and substitute an empty string,
 # which surfaces later as a confusing auth failure, not an obvious error).
-# One accepted trade-off: nexus-ai receives all five secrets this way even
-# though it only uses INTERNAL_API_KEY directly — env_file: loads a whole
-# file, not individual keys — and nexus-ai spawns MCP server subprocesses,
-# which inherit their parent's environment by default. Chosen deliberately
-# in favor of consistent reliability across every service; splitting
-# secrets.env into a smaller per-service file is the way to get both
-# precision and reliability later, if that trade-off ever needs revisiting.
+# One accepted trade-off: nexus-ai receives every secret this way although
+# it reads only INTERNAL_API_KEY (and the Postgres password inside
+# NEXUS_VECTOR_DB_URL), because env_file: loads a whole file, not single
+# keys. The image's entrypoint unsets the others in its nexus-ai-env mode
+# before the engine starts (MISSING 18b). The stdio MCP servers the engine
+# spawns do NOT inherit its environment: the MCP client gives a child only
+# HOME, LOGNAME, PATH, SHELL, TERM and USER plus the row's own secrets, and
+# the engine makes itself non-dumpable so a child cannot read
+# /proc/<engine>/environ (ENGINE_NON_DUMPABLE=0 turns that off). That holds
+# for the production command only: the dev profile's --reload parent, the
+# parent of --workers and any `docker exec` process keep the secrets
+# readable. The stdio servers themselves are not protected from each other:
+# one child can read the environment and memory of every other running
+# stdio server, whatever its project, until servers run in a separate tool
+# runner. Splitting secrets.env into per-service files would still be the
+# cleaner fix.
 # Because every consumer now reads this file via env_file: rather than
 # ${VAR} interpolation, --env-file neuralops/secrets.env in the run command
 # below is technically redundant now — kept anyway, harmless, and keeps the
@@ -225,6 +234,14 @@ services:
       - ./neuralops/secrets.env
     environment:
       - NEXUS_NUCLEUS_URL=http://nucleus:8000
+      # Optional, add here if needed (app.env does not reach the engine):
+      # MCP_STDIO_ALLOWED_COMMANDS (default ssh,npx,uvx) is the list of
+      # programs a stdio MCP server may start, matched exactly, so a path
+      # must be listed as the full path. ssh, npx and uvx are held to a
+      # strict argument grammar. A program you add has none: its arguments
+      # run as stored, so add only programs you trust with any arguments.
+      # ENGINE_NON_DUMPABLE=0 lets stdio servers read the engine's
+      # environment again (a rollback switch, keep it unset).
       # Empty URL = vectors off (embed endpoints answer 503) — a missing
       # secrets.env shows up loudly, not silently. Same DSN shape as dev.
       - NEXUS_VECTOR_DB_URL=postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/nexus_vectors
