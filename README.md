@@ -171,7 +171,7 @@ Type `/` in the message box to see every command, and `@` to mention a persona.
 
 ```bash
 neuralops update          # backs up, then moves to the latest release
-neuralops update 1.1.8    # or a specific version
+neuralops update 1.1.11   # or a specific version
 ```
 
 `neuralops backup` writes three things into `backups/neuralops-<date-time>/`: `database.sql.gz` (both databases and roles), `secrets.env`, and `projects.tar.gz`.
