@@ -255,6 +255,21 @@ services:
       # run as stored, so add only programs you trust with any arguments.
       # ENGINE_NON_DUMPABLE=0 lets stdio servers read the engine's
       # environment again (a rollback switch, keep it unset).
+      # The outbound address guard (MISSING 18f) refuses every model, MCP,
+      # OAuth and ssh dial to cloud metadata, link-local, reserved and
+      # loopback addresses and to the addresses of this stack's own
+      # containers. Endpoints on your LAN stay reachable, and so does the
+      # Docker gateway, which is the host: a port the host publishes (for
+      # example this file's dev Postgres or Redis ports) answers there.
+      # Two optional knobs, in neuralops/secrets.env:
+      # OUTBOUND_BLOCK_PRIVATE=1 refuses LAN addresses too (10/8, 172.16/12,
+      # 192.168/16, 100.64/10, fc00::/7), the gateway included.
+      # OUTBOUND_ALLOW_HOSTS=host,host:port,cidr lifts the LAN and loopback
+      # blocks for those entries only, for example ollama.lan:11434 or
+      # 127.0.0.1:11434; it never opens metadata, link-local, reserved
+      # ranges or the stack's containers. Neither knob applies to the
+      # topic's web attach or the model's web_fetch: both always refuse
+      # every private, loopback and metadata address.
       # Empty URL = vectors off (embed endpoints answer 503) — a missing
       # secrets.env shows up loudly, not silently. Same DSN shape as dev.
       - NEXUS_VECTOR_DB_URL=postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/nexus_vectors
@@ -527,9 +542,9 @@ services:
       - ./neuralops/secrets.env
     environment:
       - NEXUS_NUCLEUS_URL=http://nucleus-dev:8000
-      # MCP_STDIO_ALLOWED_PACKAGES reaches the engine through env_file, the
-      # same as on nexus-ai above (see the note there), never from a line
-      # here.
+      # MCP_STDIO_ALLOWED_PACKAGES, OUTBOUND_BLOCK_PRIVATE and
+      # OUTBOUND_ALLOW_HOSTS reach the engine through env_file, the same as
+      # on nexus-ai above (see the notes there), never from a line here.
       # Step 8: Layer 3 vector stack ON — the nexus_vectors database on the
       # SAME pgvector postgres nucleus uses (decision 2). sqlalchemy DSN.
       # Interpolated from infra.env (user) + secrets.env (password): both are
