@@ -234,7 +234,20 @@ services:
       - ./neuralops/secrets.env
     environment:
       - NEXUS_NUCLEUS_URL=http://nucleus:8000
-      # Optional, add here if needed (app.env does not reach the engine):
+      # MCP_STDIO_ALLOWED_PACKAGES: the packages npx and uvx may install
+      # beyond the catalog's own (owner ruling 2026-11-30, MISSING 18b-2).
+      # Comma separated, one ecosystem per entry: npm:<name> or pypi:<name>.
+      # npm:*, pypi:* or * allow any registry package again, which lets a
+      # project Admin run any published code on this server. Unset keeps
+      # the catalog only. Like MCP_STDIO_ALLOWED_COMMANDS it is NOT listed
+      # here: a line here would win over env_file, and a compose command run
+      # without --env-file would set it to "". Put it in
+      # neuralops/secrets.env (install.sh rewrites infra.env and app.env on
+      # every run, and a .env file only feeds ${} interpolation, never the
+      # container), then recreate the engine with
+      # `neuralops start` (`docker compose ... up -d`). `neuralops restart`
+      # keeps the old environment.
+      # Optional, set in neuralops/secrets.env, not here (see the note above):
       # MCP_STDIO_ALLOWED_COMMANDS (default ssh,npx,uvx) is the list of
       # programs a stdio MCP server may start, matched exactly, so a path
       # must be listed as the full path. ssh, npx and uvx are held to a
@@ -514,6 +527,9 @@ services:
       - ./neuralops/secrets.env
     environment:
       - NEXUS_NUCLEUS_URL=http://nucleus-dev:8000
+      # MCP_STDIO_ALLOWED_PACKAGES reaches the engine through env_file, the
+      # same as on nexus-ai above (see the note there), never from a line
+      # here.
       # Step 8: Layer 3 vector stack ON — the nexus_vectors database on the
       # SAME pgvector postgres nucleus uses (decision 2). sqlalchemy DSN.
       # Interpolated from infra.env (user) + secrets.env (password): both are
