@@ -573,7 +573,21 @@ write_app_env() {
 # Written by install.sh. The public address of THIS server.
 NEURALOPS_SERVER_URL=$1
 CENTRIFUGO_ALLOWED_ORIGINS=$1
+# Proxies in front of the server that each add the address they saw to
+# X-Forwarded-For: nginx, and Caddy too with the https profile.
+TRUSTED_PROXY_HOPS=$(trusted_proxy_hops)
 EOF
+}
+
+# The client's address is this many X-Forwarded-For entries from the right
+# (core/request_context.py). Caddy sends only the address it saw and drops
+# what the client sent (checked with caddy 2.11), and nginx adds Caddy's:
+# 2 with the https profile. Without Caddy, nginx is the first hop: 1.
+trusted_proxy_hops() {
+  case ",$PROFILES," in
+    *,https,*) echo 2 ;;
+    *) echo 1 ;;
+  esac
 }
 
 # ── 3b. the free address (public mode) ──────────────────────────────────────

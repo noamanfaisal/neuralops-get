@@ -386,6 +386,20 @@ cmd_update() {
   mv "$dl/neuralops/neuralops-cli.sh" "$NEURALOPS_DIR/neuralops/neuralops-cli.sh.new"
   rm -rf "$dl"
   sed -i.bak "s|^NEURALOPS_IMAGE=.*|NEURALOPS_IMAGE=${ref}|" "$NEURALOPS_DIR/neuralops/infra.env" && rm -f "$NEURALOPS_DIR/neuralops/infra.env.bak"
+  # Installs from before TRUSTED_PROXY_HOPS: behind Caddy (the https
+  # profile) the client's address is two X-Forwarded-For hops from the right.
+  # Written before `compose up -d` below, so this run already applies it.
+  # The update that first brings this helper still runs the old one.
+  local app_env="$NEURALOPS_DIR/neuralops/app.env"
+  if ! grep -q '^TRUSTED_PROXY_HOPS=' "$app_env"; then
+    case ",$PROFILES," in
+      *,https,*)
+        # A file whose last line has no newline gets one first.
+        if [ -s "$app_env" ] && [ -n "$(tail -c 1 "$app_env")" ]; then printf '\n' >> "$app_env"; fi
+        printf 'TRUSTED_PROXY_HOPS=2\n' >> "$app_env"
+        ;;
+    esac
+  fi
   compose pull
   compose up -d
   setup_database
