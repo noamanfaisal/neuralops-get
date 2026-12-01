@@ -8,7 +8,7 @@
 
 > **Licence:** NeuralOps Nexus is free to self-host. It ships as a compiled Docker image; the source code is not public yet. We plan to publish it under a source-available licence as the project grows. Our MCP servers [contextgraph](https://github.com/mapax-io/contextgraph) and csv-mcp are open source (Apache-2.0).
 
-This repository holds **only the installer files**: `install.sh`, the compose file, the nginx config and the `neuralops` command. NeuralOps itself ships as the Docker image [`noamanfaisal/neuralops`](https://hub.docker.com/r/noamanfaisal/neuralops).
+This repository holds **only the installer files**: `install.sh`, the compose file, the nginx config and the `neuralops` command, with `SHA256SUMS` over them and `release.env`, which names the image digest of the release. NeuralOps itself ships as the Docker image [`noamanfaisal/neuralops`](https://hub.docker.com/r/noamanfaisal/neuralops).
 
 ---
 
@@ -39,13 +39,17 @@ On a Linux server:
 curl -fsSL https://raw.githubusercontent.com/noamanfaisal/neuralops-get/main/install.sh | bash
 ```
 
-Prefer to read it first? Download, inspect, then run:
+Prefer to read it first? Download, check, inspect, then run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/noamanfaisal/neuralops-get/main/install.sh -o install.sh
+curl -fsSLO https://raw.githubusercontent.com/noamanfaisal/neuralops-get/main/install.sh
+curl -fsSLO https://raw.githubusercontent.com/noamanfaisal/neuralops-get/main/SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
 less install.sh
 bash install.sh
 ```
+
+The installer checks everything else it downloads the same way: the compose file, the nginx config and the `neuralops` command must match `SHA256SUMS`, and the image is pulled by the digest `release.env` records for the release, not by its tag alone. `neuralops update` does the same. If a check fails it stops and says why. Right after a release GitHub can serve old and new files for a few minutes, so the installer tries again for up to five minutes first.
 
 When it finishes, it prints your server's address. Open [neuralopsnexus.ai](https://neuralopsnexus.ai), add that address, and claim the server (see [below](#after-installing-claim-your-server)).
 
@@ -201,6 +205,7 @@ Set these as environment variables (or the flags shown) before `bash`:
 | `NEURALOPS_YES` / `-y` | — | `1` = never ask, take every default |
 | `NEURALOPS_VERSION` | current release | Which release to install |
 | `NEURALOPS_DIR` | `/opt/neuralops` | Install folder |
+| `NEURALOPS_SKIP_VERIFY` | — | `1` = skip the `SHA256SUMS` check and pull the image by tag. Only for a mirror or a local copy without `SHA256SUMS`, never to get past a failed check here |
 
 Example:
 
