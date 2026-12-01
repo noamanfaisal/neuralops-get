@@ -50,13 +50,22 @@
 # --env-file neuralops/secrets.env flag can no longer silently leave them
 # blank (Compose would otherwise just warn and substitute an empty string,
 # which surfaces later as a confusing auth failure, not an obvious error).
-# One accepted trade-off: nexus-ai receives all five secrets this way even
-# though it only uses INTERNAL_API_KEY directly — env_file: loads a whole
-# file, not individual keys — and nexus-ai spawns MCP server subprocesses,
-# which inherit their parent's environment by default. Chosen deliberately
-# in favor of consistent reliability across every service; splitting
-# secrets.env into a smaller per-service file is the way to get both
-# precision and reliability later, if that trade-off ever needs revisiting.
+# One accepted trade-off: nexus-ai receives every secret this way although
+# it reads only INTERNAL_API_KEY (and the Postgres password inside
+# NEXUS_VECTOR_DB_URL), because env_file: loads a whole file, not single
+# keys. The image's entrypoint unsets the others in its nexus-ai-env mode
+# before the engine starts (MISSING 18b). The stdio MCP servers the engine
+# spawns do NOT inherit its environment: the MCP client gives a child only
+# HOME, LOGNAME, PATH, SHELL, TERM and USER plus the row's own secrets, and
+# the engine makes itself non-dumpable so a child cannot read
+# /proc/<engine>/environ (ENGINE_NON_DUMPABLE=0 turns that off). That holds
+# for the production command only: the dev profile's --reload parent, the
+# parent of --workers and any `docker exec` process keep the secrets
+# readable. The stdio servers themselves are not protected from each other:
+# one child can read the environment and memory of every other running
+# stdio server, whatever its project, until servers run in a separate tool
+# runner. Splitting secrets.env into per-service files would still be the
+# cleaner fix.
 # Because every consumer now reads this file via env_file: rather than
 # ${VAR} interpolation, --env-file neuralops/secrets.env in the run command
 # below is technically redundant now — kept anyway, harmless, and keeps the
@@ -225,6 +234,42 @@ services:
       - ./neuralops/secrets.env
     environment:
       - NEXUS_NUCLEUS_URL=http://nucleus:8000
+      # MCP_STDIO_ALLOWED_PACKAGES: the packages npx and uvx may install
+      # beyond the catalog's own (owner ruling 2026-11-30, MISSING 18b-2).
+      # Comma separated, one ecosystem per entry: npm:<name> or pypi:<name>.
+      # npm:*, pypi:* or * allow any registry package again, which lets a
+      # project Admin run any published code on this server. Unset keeps
+      # the catalog only. Like MCP_STDIO_ALLOWED_COMMANDS it is NOT listed
+      # here: a line here would win over env_file, and a compose command run
+      # without --env-file would set it to "". Put it in
+      # neuralops/secrets.env (install.sh rewrites infra.env and app.env on
+      # every run, and a .env file only feeds ${} interpolation, never the
+      # container), then recreate the engine with
+      # `neuralops start` (`docker compose ... up -d`). `neuralops restart`
+      # keeps the old environment.
+      # Optional, set in neuralops/secrets.env, not here (see the note above):
+      # MCP_STDIO_ALLOWED_COMMANDS (default ssh,npx,uvx) is the list of
+      # programs a stdio MCP server may start, matched exactly, so a path
+      # must be listed as the full path. ssh, npx and uvx are held to a
+      # strict argument grammar. A program you add has none: its arguments
+      # run as stored, so add only programs you trust with any arguments.
+      # ENGINE_NON_DUMPABLE=0 lets stdio servers read the engine's
+      # environment again (a rollback switch, keep it unset).
+      # The outbound address guard (MISSING 18f) refuses every model, MCP,
+      # OAuth and ssh dial to cloud metadata, link-local, reserved and
+      # loopback addresses and to the addresses of this stack's own
+      # containers. Endpoints on your LAN stay reachable, and so does the
+      # Docker gateway, which is the host: a port the host publishes (for
+      # example this file's dev Postgres or Redis ports) answers there.
+      # Two optional knobs, in neuralops/secrets.env:
+      # OUTBOUND_BLOCK_PRIVATE=1 refuses LAN addresses too (10/8, 172.16/12,
+      # 192.168/16, 100.64/10, fc00::/7), the gateway included.
+      # OUTBOUND_ALLOW_HOSTS=host,host:port,cidr lifts the LAN and loopback
+      # blocks for those entries only, for example ollama.lan:11434 or
+      # 127.0.0.1:11434; it never opens metadata, link-local, reserved
+      # ranges or the stack's containers. Neither knob applies to the
+      # topic's web attach or the model's web_fetch: both always refuse
+      # every private, loopback and metadata address.
       # Empty URL = vectors off (embed endpoints answer 503) — a missing
       # secrets.env shows up loudly, not silently. Same DSN shape as dev.
       - NEXUS_VECTOR_DB_URL=postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/nexus_vectors
@@ -238,11 +283,8 @@ services:
     image: ${NEURALOPS_IMAGE:-noamanfaisal/neuralops:latest}
     profiles: ["production"]
     container_name: neuralops-centrifugo
-    # The four insecure flags are ignored: the image entrypoint drops them and
-    # Centrifugo requires nucleus's tokens (MISSING §18a). They stay one release
-    # so an older image brought back with `neuralops update <version>` keeps
-    # realtime, then they go.
-    command: ["centrifugo", "nexus-transport", "--admin.enabled", "--admin.insecure", "--client.insecure", "--http_api.insecure"]
+    # Centrifugo requires nucleus's tokens (MISSING §18a).
+    command: ["centrifugo", "nexus-transport"]
     restart: unless-stopped
     env_file:
       - ./neuralops/secrets.env
@@ -497,6 +539,9 @@ services:
       - ./neuralops/secrets.env
     environment:
       - NEXUS_NUCLEUS_URL=http://nucleus-dev:8000
+      # MCP_STDIO_ALLOWED_PACKAGES, OUTBOUND_BLOCK_PRIVATE and
+      # OUTBOUND_ALLOW_HOSTS reach the engine through env_file, the same as
+      # on nexus-ai above (see the notes there), never from a line here.
       # Step 8: Layer 3 vector stack ON — the nexus_vectors database on the
       # SAME pgvector postgres nucleus uses (decision 2). sqlalchemy DSN.
       # Interpolated from infra.env (user) + secrets.env (password): both are
@@ -514,11 +559,8 @@ services:
     image: neuralops:dev-local   # built once by nucleus-dev above
     profiles: ["dev"]
     container_name: neuralops-centrifugo-dev
-    # The four insecure flags are ignored: the image entrypoint drops them and
-    # Centrifugo requires nucleus's tokens (MISSING §18a). They stay one release
-    # so an older image brought back with `neuralops update <version>` keeps
-    # realtime, then they go.
-    command: ["centrifugo", "nexus-transport", "--admin.enabled", "--admin.insecure", "--client.insecure", "--http_api.insecure"]
+    # Centrifugo requires nucleus's tokens (MISSING §18a).
+    command: ["centrifugo", "nexus-transport"]
     env_file:
       - ./neuralops/secrets.env
     environment:
