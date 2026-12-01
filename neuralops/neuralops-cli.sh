@@ -9,7 +9,10 @@
 #                         free address: moves it to this server's IP if that
 #                         changed — a timer runs `address --quiet` at boot
 #                         and every 6 hours)
-#   neuralops update [V]  back up, then upgrade to version V (default: latest)
+#   neuralops update [V]  back up, then upgrade to version V (default: latest).
+#                         The new files are checked against the channel's
+#                         SHA256SUMS and the image is pulled by the digest its
+#                         release.env records (NEURALOPS_SKIP_VERIFY=1 skips both)
 #   neuralops backup      database + secrets + project files into backups/
 #   neuralops restore D   put a backup folder back: database + project files
 #                         (secrets only onto a fresh install, or with --use-backup-secrets)
@@ -113,10 +116,79 @@ wait_for() {  # wait_for "what" seconds command...
   die "Timed out waiting for $what. See: neuralops logs"
 }
 
-fetch() {
-  curl -fsSL "$NEURALOPS_RAW/$1" -o "$2.tmp" || die "Could not download $1"
-  mv "$2.tmp" "$2"
+# ── verified downloads ───────────────────────────────────────────────────────
+# Kept identical in install.sh and neuralops/neuralops-cli.sh
+# (neuralops/tests/test_installer_verify.sh checks that).
+# The channel ($NEURALOPS_RAW) publishes SHA256SUMS and release.env in the same
+# commit as its files (server-image.yml). Every file is checked against
+# SHA256SUMS before it is used, and release.env names the image digest the
+# files were published with, so the image is pulled by digest.
+# raw.githubusercontent.com caches each file for up to five minutes, so right
+# after a publish the files can disagree: a mismatch fetches the whole set
+# again, for up to five minutes, before it stops.
+# NEURALOPS_SKIP_VERIFY=1 skips the checks and pulls the image by its tag, as
+# installs did before: for a local checkout or a mirror without SHA256SUMS.
+VERIFY_TRIES=10
+VERIFY_WAIT=30
+VERIFY_ERROR=""
+
+sha256_of() {  # sha256_of <file> -> its SHA-256 in hex
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  else shasum -a 256 "$1" | cut -d' ' -f1; fi
 }
+
+# fetch_set <dir> <path>... -> each path under <dir>. Unless the checks are
+# off, returns 1 with VERIFY_ERROR set when <dir>/SHA256SUMS disagrees.
+fetch_set() {
+  local dir="$1" path want; shift
+  for path in "$@"; do
+    mkdir -p "$dir/$(dirname "$path")"
+    curl -fsSL "$NEURALOPS_RAW/$path" -o "$dir/$path" || die "Could not download $path from $NEURALOPS_RAW"
+    [ -z "${NEURALOPS_SKIP_VERIFY:-}" ] || continue
+    want="$(awk -v p="$path" '$2 == p || $2 == "*" p { print $1; exit }' "$dir/SHA256SUMS")"
+    if [ -z "$want" ]; then VERIFY_ERROR="SHA256SUMS does not list $path"; return 1; fi
+    if [ "$(sha256_of "$dir/$path")" != "$want" ]; then VERIFY_ERROR="$path does not match SHA256SUMS"; return 1; fi
+  done
+}
+
+# fetch_verified <dir> <path>... -> the paths and release.env under <dir>,
+# checked against the channel's SHA256SUMS, or a stop with the reason.
+fetch_verified() {
+  local dir="$1" try=1; shift
+  if [ -n "${NEURALOPS_SKIP_VERIFY:-}" ]; then
+    warn "NEURALOPS_SKIP_VERIFY is set: the downloads are not checked and the image is pulled by its tag."
+    fetch_set "$dir" "$@"
+    return 0
+  fi
+  command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 \
+    || die "Neither sha256sum nor shasum is installed, so the downloads cannot be checked. Install one of them and run this again."
+  while :; do
+    curl -fsSL "$NEURALOPS_RAW/SHA256SUMS" -o "$dir/SHA256SUMS" \
+      || die "There is no SHA256SUMS at $NEURALOPS_RAW, so its files cannot be checked. If the channel was published in the last five minutes, run this again then. For a local checkout or a mirror without one, run again with NEURALOPS_SKIP_VERIFY=1."
+    if fetch_set "$dir" "$@" release.env; then return 0; fi
+    [ "$try" -lt "$VERIFY_TRIES" ] || break
+    warn "$VERIFY_ERROR. The channel may be mid-update: trying again in ${VERIFY_WAIT}s ($try of $VERIFY_TRIES)."
+    try=$((try + 1))
+    sleep "$VERIFY_WAIT"
+  done
+  die "The files from $NEURALOPS_RAW failed their check ($VERIFY_ERROR), so none of them was used. On the official channel this is not a passing glitch: do not skip the check, report it. Only for a local checkout or a mirror without SHA256SUMS, run again with NEURALOPS_SKIP_VERIFY=1."
+}
+
+# image_ref <dir> <tag> -> repo:tag@digest when <dir>/release.env records the
+# tag, else repo:tag (the caller says so).
+image_ref() {
+  local file="$1/release.env" tag="$2" tags digest
+  if [ -z "${NEURALOPS_SKIP_VERIFY:-}" ] && [ -f "$file" ]; then
+    tags="$(sed -n 's/^NEURALOPS_RELEASE_TAGS="\([^"]*\)"$/\1/p' "$file")"
+    digest="$(sed -n 's/^NEURALOPS_RELEASE_DIGEST=\(sha256:[0-9a-f]\{64\}\)$/\1/p' "$file")"
+    [ -n "$digest" ] || die "release.env from $NEURALOPS_RAW names no valid image digest, so the image cannot be checked."
+    case " $tags " in
+      *" $tag "*) printf '%s:%s@%s\n' "$NEURALOPS_IMAGE_REPO" "$tag" "$digest"; return 0 ;;
+    esac
+  fi
+  printf '%s:%s\n' "$NEURALOPS_IMAGE_REPO" "$tag"
+}
+# ── end of verified downloads ────────────────────────────────────────────────
 
 # The database setup every start-from-new-code needs. All steps are safe to repeat.
 setup_database() {
@@ -297,14 +369,23 @@ cmd_restore() {
 }
 
 cmd_update() {
-  local target="${1:-latest}"
-  say "Updating to ${NEURALOPS_IMAGE_REPO}:${target}"
+  local target="${1:-latest}" dl ref
+  # The new files are fetched and checked before anything is touched.
+  dl="$(mktemp -d)"
+  fetch_verified "$dl" docker-compose.neuralops.yaml neuralops/nginx.conf neuralops/neuralops-cli.sh
+  ref="$(image_ref "$dl" "$target")"
+  say "Updating to $ref"
+  case "$ref" in
+    *@sha256:*) ;;
+    *) [ -n "${NEURALOPS_SKIP_VERIFY:-}" ] || warn "This channel records no digest for '$target', so it is pulled by its tag." ;;
+  esac
   say "Step 1: a backup first, in case anything goes wrong."
   cmd_backup
-  fetch docker-compose.neuralops.yaml "$NEURALOPS_DIR/docker-compose.neuralops.yaml"
-  fetch neuralops/nginx.conf "$NEURALOPS_DIR/neuralops/nginx.conf"
-  fetch neuralops/neuralops-cli.sh "$NEURALOPS_DIR/neuralops/neuralops-cli.sh.new"
-  sed -i.bak "s|^NEURALOPS_IMAGE=.*|NEURALOPS_IMAGE=${NEURALOPS_IMAGE_REPO}:${target}|" "$NEURALOPS_DIR/neuralops/infra.env" && rm -f "$NEURALOPS_DIR/neuralops/infra.env.bak"
+  mv "$dl/docker-compose.neuralops.yaml" "$NEURALOPS_DIR/docker-compose.neuralops.yaml"
+  mv "$dl/neuralops/nginx.conf" "$NEURALOPS_DIR/neuralops/nginx.conf"
+  mv "$dl/neuralops/neuralops-cli.sh" "$NEURALOPS_DIR/neuralops/neuralops-cli.sh.new"
+  rm -rf "$dl"
+  sed -i.bak "s|^NEURALOPS_IMAGE=.*|NEURALOPS_IMAGE=${ref}|" "$NEURALOPS_DIR/neuralops/infra.env" && rm -f "$NEURALOPS_DIR/neuralops/infra.env.bak"
   compose pull
   compose up -d
   setup_database
