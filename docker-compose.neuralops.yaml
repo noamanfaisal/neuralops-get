@@ -120,6 +120,16 @@
 # internal URL below is a service name on purpose.
 # =============================================================================
 
+# P2.4: every production container keeps at most five 10 MB log files
+# (Docker's json-file driver keeps everything by default, until the disk is
+# full). `neuralops logs` and `docker logs` read them as before. A host that
+# ships logs through another driver replaces these lines (docs/OPERATIONS.md).
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
 
   # ===========================================================================
@@ -129,11 +139,23 @@ services:
   nucleus:
     image: ${NEURALOPS_IMAGE:-noamanfaisal/neuralops:latest}
     profiles: ["production"]
+    logging: *default-logging
     container_name: neuralops-nucleus
     command: ["nucleus-env", "uvicorn", "core.asgi:application", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
     # Comes back by itself after a reboot (it had no restart policy before
     # 2026-10-24 — the database returned after a reboot, the app did not).
     restart: unless-stopped
+    # P2.4: a ceiling, not a reservation. Raise it with NUCLEUS_MEM_LIMIT=<size> in
+    # neuralops/secrets.env (docs/OPERATIONS.md).
+    mem_limit: ${NUCLEUS_MEM_LIMIT:-2g}
+    healthcheck:
+      # liveness only: the process answers (core/health.py). Monitors read
+      # /api/v1/readyz, which also checks what nucleus depends on.
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8000/api/v1/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
     volumes:
       # Same bind mount nexus-ai uses -- nucleus creates each project's
       # subfolder here (settings.PROJECTS_ROOT), nexus-ai is what actually
@@ -164,9 +186,22 @@ services:
   nucleus-celery:
     image: ${NEURALOPS_IMAGE:-noamanfaisal/neuralops:latest}
     profiles: ["production"]
+    logging: *default-logging
     container_name: neuralops-nucleus-celery
     command: ["nucleus-env", "celery", "-A", "core", "worker", "-l", "info"]
     restart: unless-stopped
+    # P2.4: a ceiling, not a reservation. Raise it with CELERY_MEM_LIMIT=<size> in
+    # neuralops/secrets.env (docs/OPERATIONS.md). The worker starts one child
+    # per CPU (celery's default), each with its own copy of nucleus, so a host
+    # with many CPUs may need more than the default.
+    mem_limit: ${CELERY_MEM_LIMIT:-4g}
+    healthcheck:
+      # the worker answers a ping through the broker (P2.4)
+      test: ["CMD-SHELL", "cd /nexus/nucleus && PYTHONPATH=/nexus/nucleus /opt/venv/nucleus-env/bin/celery -A core inspect ping -d celery@$$HOSTNAME --timeout 10 >/dev/null"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 60s
     volumes:
       - neuralops_catalog:/nexus/catalog   # writes the model catalog nucleus reads
     env_file:
@@ -179,6 +214,7 @@ services:
       - REDIS_URL=redis://redis:6379/0
       - NEXUS_AI_URL=http://nexus-ai:8000
       - CENTRIFUGO_API_URL=http://centrifugo:8000/api
+      - LOG_SERVICE=nucleus-celery
     networks:
       - neuralops-network
     depends_on:
@@ -188,9 +224,20 @@ services:
   nucleus-celery-beat:
     image: ${NEURALOPS_IMAGE:-noamanfaisal/neuralops:latest}
     profiles: ["production"]
+    logging: *default-logging
     container_name: neuralops-nucleus-celery-beat
     command: ["nucleus-env", "celery", "-A", "core", "beat", "-l", "info"]
     restart: unless-stopped
+    # P2.4: a ceiling, not a reservation. Raise it with CELERY_BEAT_MEM_LIMIT=<size> in
+    # neuralops/secrets.env (docs/OPERATIONS.md).
+    mem_limit: ${CELERY_BEAT_MEM_LIMIT:-512m}
+    healthcheck:
+      # beat has no endpoint: its broker answers (P2.4)
+      test: ["CMD", "/opt/venv/nucleus-env/bin/python", "-c", "import os, redis; redis.Redis.from_url(os.environ['REDIS_URL'], socket_timeout=5).ping()"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     env_file:
       - ./neuralops/secrets.env
     environment:
@@ -199,6 +246,7 @@ services:
       - POSTGRES_DB=${POSTGRES_DB}
       - POSTGRES_USER=${POSTGRES_USER}
       - REDIS_URL=redis://redis:6379/0
+      - LOG_SERVICE=nucleus-celery-beat
     networks:
       - neuralops-network
     depends_on:
@@ -214,9 +262,20 @@ services:
   nexus-ai:
     image: ${NEURALOPS_IMAGE:-noamanfaisal/neuralops:latest}
     profiles: ["production"]
+    logging: *default-logging
     container_name: neuralops-nexus-ai
     command: ["nexus-ai-env", "python3", "-m", "uvicorn", "fastapi_app.main:app", "--host", "0.0.0.0", "--port", "8000"]
     restart: unless-stopped
+    # P2.4: a ceiling, not a reservation. Raise it with ENGINE_MEM_LIMIT=<size> in
+    # neuralops/secrets.env (docs/OPERATIONS.md).
+    mem_limit: ${ENGINE_MEM_LIMIT:-6g}
+    healthcheck:
+      # liveness only (P2.4). Its /readyz checks the runner and the vectors
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8000/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
     volumes:
       # The whole .cache (fastembed + huggingface), same as dev — without it
       # every recreate re-downloads the embedding model.
@@ -301,6 +360,7 @@ services:
   tool-runner:
     image: ${NEURALOPS_IMAGE:-noamanfaisal/neuralops:latest}
     profiles: ["production"]
+    logging: *default-logging
     container_name: neuralops-tool-runner
     command: ["tool-runner-env", "python3", "-m", "uvicorn", "tool_runner.app:from_env", "--factory", "--host", "0.0.0.0", "--port", "8100"]
     restart: unless-stopped
@@ -326,6 +386,8 @@ services:
       - TOOL_RUNNER_WRITABLE_PROJECTS=${TOOL_RUNNER_WRITABLE_PROJECTS:-}
       - TOOL_RUNNER_SERVER_PROCS=${TOOL_RUNNER_SERVER_PROCS:-}
       - TOOL_RUNNER_SERVER_MEMORY_MB=${TOOL_RUNNER_SERVER_MEMORY_MB:-}
+      # P2.4: text or json log lines, like the other services
+      - LOG_FORMAT=${LOG_FORMAT:-}
     volumes:
       - neuralops_runner_home:/runner/home
       # the same project folders the engine works in (one runner for
@@ -342,10 +404,21 @@ services:
   centrifugo:
     image: ${NEURALOPS_IMAGE:-noamanfaisal/neuralops:latest}
     profiles: ["production"]
+    logging: *default-logging
     container_name: neuralops-centrifugo
     # Centrifugo requires nucleus's tokens (MISSING §18a).
     command: ["centrifugo", "nexus-transport"]
     restart: unless-stopped
+    # P2.4: a ceiling, not a reservation. Raise it with CENTRIFUGO_MEM_LIMIT=<size> in
+    # neuralops/secrets.env (docs/OPERATIONS.md).
+    mem_limit: ${CENTRIFUGO_MEM_LIMIT:-512m}
+    healthcheck:
+      # the HTTP API answers with its key (P2.4)
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null -X POST -H \"X-API-Key: $$CENTRIFUGO_API_KEY\" -d '{}' http://127.0.0.1:8000/api/info"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     env_file:
       - ./neuralops/secrets.env
       - ./neuralops/app.env
@@ -363,8 +436,18 @@ services:
     # then CREATE DATABASE nexus_vectors + CREATE EXTENSION vector in it.
     image: pgvector/pgvector:0.8.7-pg17
     profiles: ["production"]
+    logging: *default-logging
     container_name: neuralops-postgres
     restart: always
+    # P2.4: a ceiling, not a reservation. Raise it with POSTGRES_MEM_LIMIT=<size> in
+    # neuralops/secrets.env (docs/OPERATIONS.md).
+    mem_limit: ${POSTGRES_MEM_LIMIT:-2g}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -q"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     env_file:
       - ./neuralops/secrets.env
     environment:
@@ -384,8 +467,17 @@ services:
   redis:
     image: redis:7-alpine
     profiles: ["production"]
+    logging: *default-logging
     container_name: neuralops-redis
     restart: unless-stopped
+    # P2.4: a ceiling, not a reservation. Raise it with REDIS_MEM_LIMIT=<size> in
+    # neuralops/secrets.env (docs/OPERATIONS.md).
+    mem_limit: ${REDIS_MEM_LIMIT:-1g}
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
     # This machine only, same reason as postgres — and redis has no password.
     ports:
       - "${REDIS_BIND:-127.0.0.1}:${REDIS_HOST_PORT:-6395}:6379"
@@ -402,8 +494,20 @@ services:
   nginx:
     image: nginx:alpine
     profiles: ["production"]
+    logging: *default-logging
     container_name: neuralops-nginx
     restart: unless-stopped
+    # P2.4: a ceiling, not a reservation. Raise it with NGINX_MEM_LIMIT=<size> in
+    # neuralops/secrets.env (docs/OPERATIONS.md).
+    mem_limit: ${NGINX_MEM_LIMIT:-256m}
+    healthcheck:
+      # the API answers through nginx, so it reads unhealthy while nucleus is
+      # down too: that is what a user would meet (P2.4)
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/api/v1/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
     # NGINX_BIND: 0.0.0.0 (default) serves the LAN; the one-command installer
     # sets 127.0.0.1 because Caddy (domain mode) or Tailscale (machine level)
     # fronts it and nothing else should reach it in the clear.
@@ -427,8 +531,17 @@ services:
   caddy:
     image: caddy:2-alpine
     profiles: ["https"]
+    logging: *default-logging
     container_name: neuralops-caddy
     restart: unless-stopped
+    # P2.4: a ceiling, not a reservation. Raise it with CADDY_MEM_LIMIT=<size> in
+    # neuralops/secrets.env (docs/OPERATIONS.md).
+    mem_limit: ${CADDY_MEM_LIMIT:-256m}
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "80"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     command: ["caddy", "reverse-proxy", "--from", "${NEURALOPS_DOMAIN:-localhost}", "--to", "nginx:80"]
     # CADDY_BIND (infra.env): every address by default; the installer narrows
     # it to the main address when another program (Tailscale's own 443, say)
@@ -463,6 +576,15 @@ services:
     profiles: ["dev"]
     container_name: neuralops-nucleus-dev
     command: ["nucleus-env", "uvicorn", "core.asgi:application", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    # P2.4: the same check as production. Dev sets no memory ceilings.
+    healthcheck:
+      # liveness only: the process answers (core/health.py). Monitors read
+      # /api/v1/readyz, which also checks what nucleus depends on.
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8000/api/v1/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
     # command: ["nucleus-env", "tail", "-f", "/dev/null"]
     volumes:
       - ./modules/nexus-nucleus:/nexus/nucleus
@@ -520,6 +642,14 @@ services:
     profiles: ["dev"]
     container_name: neuralops-nucleus-celery-dev
     command: ["nucleus-env", "celery", "-A", "core", "worker", "-l", "info"]
+    # P2.4: the same check as production. Dev sets no memory ceilings.
+    healthcheck:
+      # the worker answers a ping through the broker (P2.4)
+      test: ["CMD-SHELL", "cd /nexus/nucleus && PYTHONPATH=/nexus/nucleus /opt/venv/nucleus-env/bin/celery -A core inspect ping -d celery@$$HOSTNAME --timeout 10 >/dev/null"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 60s
     # command: ["nexus-ai-env", "tail", "-f", "/dev/null"]
     restart: unless-stopped
     volumes:
@@ -547,6 +677,14 @@ services:
     profiles: ["dev"]
     container_name: neuralops-nucleus-celery-beat-dev
     command: ["nucleus-env", "celery", "-A", "core", "beat", "-l", "info"]
+    # P2.4: the same check as production. Dev sets no memory ceilings.
+    healthcheck:
+      # beat has no endpoint: its broker answers (P2.4)
+      test: ["CMD", "/opt/venv/nucleus-env/bin/python", "-c", "import os, redis; redis.Redis.from_url(os.environ['REDIS_URL'], socket_timeout=5).ping()"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     restart: unless-stopped
     volumes:
       - ./modules/nexus-nucleus:/nexus/nucleus
@@ -585,6 +723,14 @@ services:
     profiles: ["dev"]
     container_name: neuralops-nexus-ai-new
     command: ["nexus-ai-env", "python3", "-m", "uvicorn", "fastapi_app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    # P2.4: the same check as production. Dev sets no memory ceilings.
+    healthcheck:
+      # liveness only (P2.4). Its /readyz checks the runner and the vectors
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8000/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
     # command: ["nexus-ai-env", "tail", "-f", "/dev/null"]   # DEBUG: idle — start the engine by hand (VSCode); swap comments to run normally
     volumes:
       - ./modules/nexus-ai:/nexus/ai
@@ -647,6 +793,13 @@ services:
       - TOOL_RUNNER_WRITABLE_PROJECTS=${TOOL_RUNNER_WRITABLE_PROJECTS:-}
       - TOOL_RUNNER_SERVER_PROCS=${TOOL_RUNNER_SERVER_PROCS:-}
       - TOOL_RUNNER_SERVER_MEMORY_MB=${TOOL_RUNNER_SERVER_MEMORY_MB:-}
+      - LOG_FORMAT=${LOG_FORMAT:-}
+    # P2.4: the same check as production. Dev sets no memory ceilings.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8100/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     volumes:
       - ./modules/nexus-ai:/nexus/ai:ro
       - neuralops_runner_home_dev:/runner/home
@@ -660,6 +813,14 @@ services:
     container_name: neuralops-centrifugo-dev
     # Centrifugo requires nucleus's tokens (MISSING §18a).
     command: ["centrifugo", "nexus-transport"]
+    # P2.4: the same check as production. Dev sets no memory ceilings.
+    healthcheck:
+      # the HTTP API answers with its key (P2.4)
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null -X POST -H \"X-API-Key: $$CENTRIFUGO_API_KEY\" -d '{}' http://127.0.0.1:8000/api/info"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     env_file:
       - ./neuralops/secrets.env
     environment:
@@ -682,6 +843,13 @@ services:
     profiles: ["dev"]
     container_name: neuralops-postgres-dev
     restart: always
+    # P2.4: the same check as production. Dev sets no memory ceilings.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -q"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     env_file:
       - ./neuralops/secrets.env
     environment:
@@ -699,6 +867,12 @@ services:
     profiles: ["dev"]
     container_name: neuralops-redis-dev
     restart: unless-stopped
+    # P2.4: the same check as production. Dev sets no memory ceilings.
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
     ports:
       - "${DEV_REDIS_HOST_PORT:-6396}:6379"
     volumes:
@@ -711,6 +885,15 @@ services:
     profiles: ["dev"]
     container_name: neuralops-nginx-dev
     restart: unless-stopped
+    # P2.4: the same check as production. Dev sets no memory ceilings.
+    healthcheck:
+      # the API answers through nginx, so it reads unhealthy while nucleus is
+      # down too: that is what a user would meet (P2.4)
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/api/v1/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
     ports:
       - "${DEV_NGINX_HOST_PORT:-8096}:80"
     volumes:
