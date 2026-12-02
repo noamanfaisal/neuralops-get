@@ -511,7 +511,8 @@ NEURALOPS_PUBLIC_IP=${NEURALOPS_PUBLIC_IP}
 EOF
   write_app_env "${SERVER_URL:-http://localhost:8095}"
 
-  # Secrets: generated ONCE. An existing file is never touched.
+  # Secrets: generated ONCE. An existing file is never regenerated (one
+  # key may be appended, below).
   if [ ! -f "$NEURALOPS_DIR/neuralops/secrets.env" ]; then
     # An old database volume WITHOUT its secrets file would refuse the new
     # password (postgres keeps the one it was created with). Nothing is ever
@@ -525,6 +526,15 @@ EOF
     grep -q '^SECRET_KEY=' "$NEURALOPS_DIR/neuralops/secrets.env.tmp" || die "Generating this install's secrets failed."
     mv "$NEURALOPS_DIR/neuralops/secrets.env.tmp" "$NEURALOPS_DIR/neuralops/secrets.env"
     ok "Generated this install's own secrets (kept in neuralops/secrets.env, never regenerated)"
+  fi
+  # The tool runner's key (MISSING 18b-1): a secrets file kept from an
+  # install made before the runner existed has none. Appended once, never
+  # replaced, the same rule as neuralops-cli.sh's ensure_runner_key.
+  runner_key="$(sed -n 's/^TOOL_RUNNER_KEY=//p' "$NEURALOPS_DIR/neuralops/secrets.env" | tail -n 1)"
+  if [ "${#runner_key}" -lt 32 ]; then
+    printf '\nTOOL_RUNNER_KEY=%s\n' "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" \
+      >> "$NEURALOPS_DIR/neuralops/secrets.env"
+    ok "Added the tool runner's key to neuralops/secrets.env"
   fi
 
   # The engine runs as UID 1000 and writes project files here.

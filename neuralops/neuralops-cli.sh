@@ -190,6 +190,25 @@ image_ref() {
 }
 # ── end of verified downloads ────────────────────────────────────────────────
 
+# The tool runner's key (MISSING 18b-1). init-secrets writes it on a new
+# install; one made before the runner existed has none, so it is appended
+# here, once, before every `up`. An existing key is never replaced. Without
+# it the runner does not start and stdio MCP servers show as unavailable.
+ensure_runner_key() {
+  local file="$NEURALOPS_DIR/neuralops/secrets.env" key
+  [ -f "$file" ] || return 0
+  key="$(sed -n 's/^TOOL_RUNNER_KEY=//p' "$file" 2>/dev/null || $SUDO sed -n 's/^TOOL_RUNNER_KEY=//p' "$file")"
+  key="$(printf '%s\n' "$key" | tail -n 1)"
+  [ "${#key}" -ge 32 ] && return 0
+  key="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  if [ -w "$file" ]; then
+    printf '\nTOOL_RUNNER_KEY=%s\n' "$key" >> "$file"
+  else
+    printf '\nTOOL_RUNNER_KEY=%s\n' "$key" | $SUDO tee -a "$file" >/dev/null
+  fi
+  ok "Added the tool runner's key to neuralops/secrets.env"
+}
+
 # The database setup every start-from-new-code needs. All steps are safe to repeat.
 setup_database() {
   # shellcheck disable=SC2086
@@ -363,6 +382,7 @@ cmd_restore() {
   ok "Project files (the old folder, if any, is projects.replaced-$ts)"
 
   say "Starting everything and bringing the database up to this version…"
+  ensure_runner_key
   compose up -d >/dev/null
   setup_database
   ok "Restored. Sign in and check a project — chats, models and files should all be back."
@@ -401,6 +421,7 @@ cmd_update() {
     esac
   fi
   compose pull
+  ensure_runner_key
   compose up -d
   setup_database
   # Swap in the newer helper last, so this running copy is never edited mid-run.
@@ -432,7 +453,7 @@ cmd_uninstall() {
     # shellcheck disable=SC2086
     $DOCKER volume rm -f neuralops_neuralops_postgres_data neuralops_neuralops_redis_data \
       neuralops_neuralops_catalog neuralops_neuralops_fastembed_cache neuralops_neuralops_caddy_data \
-      neuralops_neuralops_caddy_config >/dev/null 2>&1 || true
+      neuralops_neuralops_caddy_config neuralops_neuralops_runner_home >/dev/null 2>&1 || true
     if [ "${NEURALOPS_MODE:-}" = "tailscale" ] && command -v tailscale >/dev/null 2>&1; then
       $TS_CMD serve reset >/dev/null 2>&1 || true
     fi
@@ -476,7 +497,7 @@ case "${1:-help}" in
   logs)      shift; compose logs --tail 100 -f "$@" ;;
   restart)   compose restart ;;
   stop)      compose stop ;;
-  start)     compose up -d ;;
+  start)     ensure_runner_key; compose up -d ;;
   uninstall) cmd_uninstall ;;
   *)
     echo

@@ -54,18 +54,10 @@
 # it reads only INTERNAL_API_KEY (and the Postgres password inside
 # NEXUS_VECTOR_DB_URL), because env_file: loads a whole file, not single
 # keys. The image's entrypoint unsets the others in its nexus-ai-env mode
-# before the engine starts (MISSING 18b). The stdio MCP servers the engine
-# spawns do NOT inherit its environment: the MCP client gives a child only
-# HOME, LOGNAME, PATH, SHELL, TERM and USER plus the row's own secrets, and
-# the engine makes itself non-dumpable so a child cannot read
-# /proc/<engine>/environ (ENGINE_NON_DUMPABLE=0 turns that off). That holds
-# for the production command only: the dev profile's --reload parent, the
-# parent of --workers and any `docker exec` process keep the secrets
-# readable. The stdio servers themselves are not protected from each other:
-# one child can read the environment and memory of every other running
-# stdio server, whatever its project, until servers run in a separate tool
-# runner. Splitting secrets.env into per-service files would still be the
-# cleaner fix.
+# before the engine starts (MISSING 18b). The engine spawns no stdio MCP
+# server: the tool-runner service below does (MISSING 18b-1), with no
+# env_file, on its own network, each server as its own user. Splitting
+# secrets.env into per-service files would still be the cleaner fix.
 # Because every consumer now reads this file via env_file: rather than
 # ${VAR} interpolation, --env-file neuralops/secrets.env in the run command
 # below is technically redundant now — kept anyway, harmless, and keeps the
@@ -253,6 +245,9 @@ services:
       # must be listed as the full path. ssh, npx and uvx are held to a
       # strict argument grammar. A program you add has none: its arguments
       # run as stored, so add only programs you trust with any arguments.
+      # The tool runner below reads both lists from the same file, so the
+      # engine's check and the runner's agree; recreate both with
+      # `neuralops start`.
       # ENGINE_NON_DUMPABLE=0 lets stdio servers read the engine's
       # environment again (a rollback switch, keep it unset).
       # The outbound address guard (MISSING 18f) refuses every model, MCP,
@@ -273,11 +268,76 @@ services:
       # Empty URL = vectors off (embed endpoints answer 503) — a missing
       # secrets.env shows up loudly, not silently. Same DSN shape as dev.
       - NEXUS_VECTOR_DB_URL=postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/nexus_vectors
+      # stdio MCP servers start in the tool runner below; the engine reads
+      # TOOL_RUNNER_KEY from secrets.env. Removing this line makes the
+      # engine spawn them itself again (the rollback).
+      - TOOL_RUNNER_URL=http://tool-runner:8100
     networks:
       - neuralops-network
+      - neuralops-tools
     depends_on:
       - postgres
       - nucleus
+
+  # The tool runner (MISSING 18b-1): every stdio MCP server runs here, each
+  # as its own user (uid 20000 and up) with its own home on
+  # neuralops_runner_home, reading the project folders without writing
+  # them, and nothing else of the stack is in reach. Each server is held to
+  # 64 processes of its uid and 1.5 GB of address space per process
+  # (TOOL_RUNNER_SERVER_PROCS, TOOL_RUNNER_SERVER_MEMORY_MB in secrets.env).
+  # TOOL_RUNNER_WRITABLE_PROJECTS=1 in neuralops/secrets.env lets servers
+  # write the working trees too, never .git (weaker: every server can then
+  # change every project's files, MISSING 18b-1). No
+  # env_file: it gets the key the engine uses to reach it and the two stdio
+  # allowlists, interpolated from neuralops/secrets.env (every `neuralops`
+  # command passes it), and nothing else. It is on neuralops-tools only, so
+  # postgres, redis and nucleus are not on its network. A port the host
+  # publishes on all addresses (POSTGRES_BIND or REDIS_BIND set to 0.0.0.0)
+  # still answers through the host. The supervisor runs as root with four
+  # capabilities, to start each server as its user and stop it. Without a
+  # key of 32 characters it does not start, and the engine names every
+  # stdio server unavailable ("tool runner is not running, run neuralops
+  # start"), which appends the key.
+  tool-runner:
+    image: ${NEURALOPS_IMAGE:-noamanfaisal/neuralops:latest}
+    profiles: ["production"]
+    container_name: neuralops-tool-runner
+    command: ["tool-runner-env", "python3", "-m", "uvicorn", "tool_runner.app:from_env", "--factory", "--host", "0.0.0.0", "--port", "8100"]
+    restart: unless-stopped
+    user: "0:0"
+    # an init as pid 1 reaps what a server leaves behind
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+      # the runner's own: key files, root-only (tool_runner/app.py)
+      - /run/tool-runner:mode=0711
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, KILL, CHOWN]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: 2g
+    environment:
+      - TOOL_RUNNER_KEY=${TOOL_RUNNER_KEY:-}
+      - MCP_STDIO_ALLOWED_COMMANDS=${MCP_STDIO_ALLOWED_COMMANDS:-ssh,npx,uvx}
+      - MCP_STDIO_ALLOWED_PACKAGES=${MCP_STDIO_ALLOWED_PACKAGES:-}
+      # 1 lets servers write the project folders (weaker, MISSING 18b-1)
+      - TOOL_RUNNER_WRITABLE_PROJECTS=${TOOL_RUNNER_WRITABLE_PROJECTS:-}
+      - TOOL_RUNNER_SERVER_PROCS=${TOOL_RUNNER_SERVER_PROCS:-}
+      - TOOL_RUNNER_SERVER_MEMORY_MB=${TOOL_RUNNER_SERVER_MEMORY_MB:-}
+    volumes:
+      - neuralops_runner_home:/runner/home
+      # the same project folders the engine works in (one runner for
+      # every project, MISSING 18b-1)
+      - ./projects:/nexus/projects
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8100/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - neuralops-tools
 
   centrifugo:
     image: ${NEURALOPS_IMAGE:-noamanfaisal/neuralops:latest}
@@ -549,11 +609,50 @@ services:
       # off and the embed endpoints answer 503, so a missing flag shows up
       # loudly, not silently.
       - NEXUS_VECTOR_DB_URL=postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres-dev:5432/nexus_vectors
+      - TOOL_RUNNER_URL=http://tool-runner-dev:8100   # see nexus-ai above
     networks:
       - neuralops-network
+      - neuralops-tools
     depends_on:
       - nucleus-dev
       - postgres-dev
+
+  # The production tool-runner's twin (see the notes there), running the
+  # checkout's engine code read-only.
+  tool-runner-dev:
+    image: neuralops:dev-local   # built once by nucleus-dev above
+    profiles: ["dev"]
+    container_name: neuralops-tool-runner-dev
+    command: ["tool-runner-env", "python3", "-m", "uvicorn", "tool_runner.app:from_env", "--factory", "--host", "0.0.0.0", "--port", "8100"]
+    restart: unless-stopped
+    user: "0:0"
+    # an init as pid 1 reaps what a server leaves behind
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+      # the runner's own: key files, root-only (tool_runner/app.py)
+      - /run/tool-runner:mode=0711
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, KILL, CHOWN]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: 2g
+    environment:
+      - TOOL_RUNNER_KEY=${TOOL_RUNNER_KEY:-}
+      - MCP_STDIO_ALLOWED_COMMANDS=${MCP_STDIO_ALLOWED_COMMANDS:-ssh,npx,uvx}
+      - MCP_STDIO_ALLOWED_PACKAGES=${MCP_STDIO_ALLOWED_PACKAGES:-}
+      # 1 lets servers write the project folders (weaker, MISSING 18b-1)
+      - TOOL_RUNNER_WRITABLE_PROJECTS=${TOOL_RUNNER_WRITABLE_PROJECTS:-}
+      - TOOL_RUNNER_SERVER_PROCS=${TOOL_RUNNER_SERVER_PROCS:-}
+      - TOOL_RUNNER_SERVER_MEMORY_MB=${TOOL_RUNNER_SERVER_MEMORY_MB:-}
+    volumes:
+      - ./modules/nexus-ai:/nexus/ai:ro
+      - neuralops_runner_home_dev:/runner/home
+      - ./projects:/nexus/projects
+    networks:
+      - neuralops-tools
 
   centrifugo-dev:
     image: neuralops:dev-local   # built once by nucleus-dev above
@@ -626,6 +725,10 @@ networks:
   neuralops-network:
     name: neuralops-network
     driver: bridge
+  # The tool runner's network: the runner and the engine, nothing else.
+  neuralops-tools:
+    name: neuralops-tools
+    driver: bridge
 
 volumes:
   neuralops_postgres_data:
@@ -640,3 +743,5 @@ volumes:
   neuralops_projects_dev:
   neuralops_catalog:
   neuralops_catalog_dev:
+  neuralops_runner_home:
+  neuralops_runner_home_dev:
