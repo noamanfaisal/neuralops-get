@@ -378,6 +378,14 @@ case "${1:-help}" in
   update)    shift; cmd_update "${1:-latest}" ;;
   backup)    cmd_backup ;;
   restore)   shift; cmd_restore "${1:-}" "${2:-}" ;;
+  console)
+    # The project console: call a project's MCP tools from this terminal
+    # (server 1.1.15+ ships the client inside the image). Sign-in and the
+    # owner/admin console right are checked by the server on every line.
+    shift
+    # shellcheck disable=SC2086
+    $DOCKER exec -it neuralops-nucleus /opt/venv/nucleus-env/bin/neuralops-console "$@"
+    ;;
   logs)      shift; compose logs --tail 100 -f "$@" ;;
   restart)   compose restart ;;
   stop)      compose stop ;;
@@ -393,6 +401,7 @@ case "${1:-help}" in
     say "  update [ver]    back up, then upgrade (default: latest)"
     say "  backup          database + secrets + project files into backups/"
     say "  restore <dir>   put a backup back (database + project files)"
+    say "  console         the project console: call a project's MCP tools (owner/admin, 1.1.15+)"
     say "  logs [service]  follow the logs"
     say "  restart | stop | start"
     say "  uninstall       remove it (data kept unless you type DELETE)"
